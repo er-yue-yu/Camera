@@ -5,7 +5,7 @@ ROOT = Path(__file__).resolve().parent
 
 # ---------------- 相机（HBVCAM-W202011HD V33，左右并排输出） ----------------
 CAM_INDEX = 1            # 摄像头编号；笔记本自带摄像头一般是 0，外接双目常是 1
-CAM_BACKEND = "dshow"   # Windows 下的取图后端：dshow 或 msmf；卡的话先跑 python cam_probe.py 看哪个快
+CAM_BACKEND = "auto"    # Windows 取图后端：auto（自动试 msmf / dshow，选实测最快的）、msmf、dshow
 FRAME_W, FRAME_H = 2560, 720   # 整帧分辨率，左右各 1280×720
 IMG_W, IMG_H = FRAME_W // 2, FRAME_H
 

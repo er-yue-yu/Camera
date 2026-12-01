@@ -1,8 +1,10 @@
 """双目三维重建公共模块：相机、标定读写、极线校正、立体匹配（SGBM / RAFT-Stereo）、点云与测量。"""
+import os
 import sys
 import time
 from pathlib import Path
 
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")  # 让 msmf 打开相机快很多
 import cv2
 import numpy as np
 
@@ -10,29 +12,71 @@ import config as C
 
 
 # =============================== 相机 ===============================
-def open_camera(index=C.CAM_INDEX, verbose=True):
-    """打开左右并排输出的双目相机（Windows 用 DirectShow，其他系统用默认后端）。
-    必须用 MJPG：2560×720 若退回未压缩的 YUYV，USB2.0 带宽只够几帧每秒。"""
-    api = cv2.CAP_ANY
-    if sys.platform.startswith("win"):
-        api = {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF}.get(getattr(C, "CAM_BACKEND", "dshow"), cv2.CAP_ANY)
+def _fourcc(cap):
+    v = int(cap.get(cv2.CAP_PROP_FOURCC))
+    return "".join(chr((v >> 8 * i) & 0xFF) for i in range(4)).strip("\x00") or "?"
+
+
+def _open(index, api):
     cap = cv2.VideoCapture(index, api)
     if not cap.isOpened():
-        raise RuntimeError(f"无法打开摄像头 {index}，试试 --cam 0 / 2")
+        return None
     mjpg = cv2.VideoWriter_fourcc(*"MJPG")
     cap.set(cv2.CAP_PROP_FOURCC, mjpg)          # 有的驱动要求先设格式再设分辨率
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, C.FRAME_W)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, C.FRAME_H)
     cap.set(cv2.CAP_PROP_FOURCC, mjpg)          # 有的驱动设分辨率后会重置格式，再设一次
     cap.set(cv2.CAP_PROP_FPS, 30)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)         # 只留最新一帧，减少延迟
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+
+def _measure(cap, n=12):
+    for _ in range(3):
+        cap.read()
+    t, ok_n = time.time(), 0
+    for _ in range(n):
+        ok_n += cap.read()[0]
+    return ok_n / max(time.time() - t, 1e-3)
+
+
+def open_camera(index=C.CAM_INDEX, verbose=True):
+    """打开左右并排输出的双目相机。
+    2560×720 必须走 MJPG 压缩：未压缩的 YUY2 每帧 3.7 MB，USB 只够 3~5 帧/秒。
+    Windows 的 DirectShow（dshow）常常不听 MJPG 设置、退回 YUY2；Media Foundation（msmf，
+    OpenCV 默认、老师代码用的就是它）一般会自动选 MJPG。CAM_BACKEND=auto 时两个都试，留实测最快的。"""
+    if not sys.platform.startswith("win"):
+        cands = [("any", cv2.CAP_ANY)]
+    else:
+        mode = getattr(C, "CAM_BACKEND", "auto")
+        allb = {"msmf": cv2.CAP_MSMF, "dshow": cv2.CAP_DSHOW}
+        cands = list(allb.items()) if mode == "auto" else [(mode, allb.get(mode, cv2.CAP_ANY))]
+    best = None
+    for name, api in cands:
+        cap = _open(index, api)
+        if cap is None:
+            if verbose:
+                print(f"相机 {index}：{name} 打不开")
+            continue
+        fps = _measure(cap) if len(cands) > 1 else cap.get(cv2.CAP_PROP_FPS)
+        if verbose:
+            print(f"相机 {index} [{name}]：{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
+                  f"格式 {_fourcc(cap)!r} {'实测' if len(cands) > 1 else '标称'} {fps:.0f} fps")
+        if best is None or fps > best[0]:
+            if best:
+                best[1].release()
+            best = (fps, cap, name)
+        else:
+            cap.release()
+        if len(cands) > 1 and fps >= 20:      # 够快就不再试下一个
+            break
+    if best is None:
+        raise RuntimeError(f"无法打开摄像头 {index}，试试 --cam 0 / 2")
+    fps, cap, name = best
     if verbose:
-        fcc = int(cap.get(cv2.CAP_PROP_FOURCC))
-        fcc = "".join(chr((fcc >> 8 * i) & 0xFF) for i in range(4))
-        print(f"相机 {index}：{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
-              f"格式 {fcc!r} 标称 {cap.get(cv2.CAP_PROP_FPS):.0f} fps")
-        if fcc.strip("\x00").upper() not in ("MJPG", ""):
-            print("⚠️ 相机没有用 MJPG，2560×720 会很卡；换 USB 3.0 口或检查驱动")
+        print(f"使用 {name}")
+        if len(cands) > 1 and fps < 10:
+            print("⚠️ 两种后端都只有个位数帧率：换 USB 3.0 口（蓝色）或不经过扩展坞直插再试")
     return cap
 
 
