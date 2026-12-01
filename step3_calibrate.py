@@ -35,7 +35,27 @@ def detect(gray):
         ok, c = cv2.findChessboardCorners(gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE)
         if ok:
             c = cv2.cornerSubPix(gray, c, (7, 7), (-1, -1), CRIT)
-    return c.astype(np.float32) if ok else None
+    return canon(c.astype(np.float32)) if ok else None
+
+
+def canon(c):
+    """统一角点顺序。8×5 棋盘旋转 180° 后和自己重合，OpenCV 有时从左上角数起、有时从右下角数起；
+    单目标定不受影响（相当于棋盘转了半圈），但同一对图里左右顺序不一致时，双目 RMS 会变成几十像素、
+    基线也会算错。这里规定“第一个角点 → 最后一个角点”朝右（竖直时朝下）。"""
+    p = c.reshape(-1, 2)
+    d = p[-1] - p[0]
+    if d[0] < 0 or (abs(d[0]) < 1e-6 and d[1] < 0):
+        c = c[::-1].copy()
+    return c
+
+
+def align(cl, cr):
+    """让右图角点顺序和左图一致（两台相机看棋盘的方向几乎相同）。返回 (右图角点, 是否翻转)。"""
+    dl = cl.reshape(-1, 2)[-1] - cl.reshape(-1, 2)[0]
+    dr = cr.reshape(-1, 2)[-1] - cr.reshape(-1, 2)[0]
+    if float(dl @ dr) < 0:
+        return cr[::-1].copy(), True
+    return cr, False
 
 
 def sharpness(gray, corners):
@@ -182,10 +202,12 @@ def mono_calib(views, objp, size, drop, label, log):
         p = [views[i][1] for i in keep]
         rms, K, D, rv, tv = cv2.calibrateCamera(o, p, size, None, None, criteria=CRIT)
         err = per_view_rms(o, p, rv, tv, K, D)
-        bad = [k for k, e in zip(keep, err) if e > drop]
-        if it == 3 or not bad or len(keep) - len(bad) < 8:
+        # 每轮最多剔除最差的 15%，总共至少保留 60%（真实图像卷帘快门误差偏大，一刀切会把大部分图都删掉）
+        order = sorted(zip(err, keep), reverse=True)
+        bad = [k for e, k in order[:max(1, int(len(keep) * 0.15))] if e > drop]
+        if it == 3 or not bad or len(keep) - len(bad) < max(8, int(len(views) * 0.6)):
             break
-        log(f"{label}剔除：" + ", ".join(f"{views[k][0]}({e:.2f}px)" for k, e in zip(keep, err) if e > drop))
+        log(f"{label}剔除：" + ", ".join(f"{views[k][0]}({e:.2f}px)" for e, k in order if k in bad))
         keep = [k for k in keep if k not in bad]
     return dict(rms=rms, K=K, D=D, keep=keep, err=err)
 
@@ -204,6 +226,9 @@ def calibrate(images=C.CALIB_IMG_DIR, drop=1.0, log=print):
         size = size or gl.shape[::-1]
         cl, cr = detect(gl), detect(gr)
         if cl is not None and cr is not None:
+            cr, flipped = align(cl, cr)
+            if flipped:
+                log(f"{lf.name}：右图角点顺序和左图相反，已自动对齐")
             stereo.append((lf.name, cl, cr, (lf, rf)))
         else:
             log(f"{lf.name}：左右没有都拍全棋盘，不参与外参")
