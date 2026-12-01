@@ -81,17 +81,21 @@
 <section>
   <div class="card">
     <h2>① 标定（Step 1-3）</h2>
-    <div class="muted">棋盘 8×5 内角点、方格 29 mm。棋盘放稳，拍 20~30 对，覆盖四角、远近和不同倾斜。</div>
+    <div class="muted">棋盘 8×5 内角点、方格 29 mm，拍时放稳。先拍单目图（标内参）：棋盘只需在一个相机里，尽量推到画面四角和边缘，左右各 15~25 张；再拍双目图对（标外参）：两个相机都看到完整棋盘，15~30 对。</div>
     <div class="row">
-      <button id="capCalib">拍一对标定图</button>
-      <span>已拍 <b id="calibCount">0</b> 对</span>
+      <button id="capMono">拍单目图</button>
+      <span>单目 左 <b id="monoL">0</b> 张 · 右 <b id="monoR">0</b> 张</span>
+    </div>
+    <div class="row">
+      <button id="capCalib">拍一对双目图</button>
+      <span>双目 <b id="calibCount">0</b> 对</span>
       <button class="primary" id="doCalib">开始标定</button>
     </div>
     <div class="row">
       <label>导入旧标定图 <input type="file" id="impFiles" multiple accept="image/*"></label>
       <button id="doImport">导入并检查</button>
     </div>
-    <div class="muted">支持 left_xxx / right_xxx 图对，或 2560×720 左右并排整帧；不合格的（没拍全棋盘、模糊、分辨率不对）自动剔除，原因见日志。</div>
+    <div class="muted">同名的 left_xxx / right_xxx 和 2560×720 左右并排整帧算双目图对；单独的 left_xxx 或 right_xxx 算单目图；只有一侧拍全棋盘的图对，那一侧转为单目图。不合格的（没拍全棋盘、模糊、分辨率不对）自动剔除，原因见日志。</div>
     <div id="calibOut" class="muted"></div>
     <div class="imgs" id="calibImg"></div>
   </div>
@@ -173,6 +177,7 @@ $("#view").onclick = e => {
 $("#clearPts").onclick = () => { pts = []; post("/api/points", {points: []}); };
 
 // ---------------- 标定 ----------------
+$("#capMono").onclick = e => busy(e.target, post("/api/capture", {kind: "mono"}));
 $("#capCalib").onclick = e => busy(e.target, post("/api/capture", {kind: "calib"}));
 $("#doImport").onclick = e => {
   const fs = $("#impFiles").files;
@@ -181,7 +186,7 @@ $("#doImport").onclick = e => {
   for (const f of fs) fd.append("files", f);
   busy(e.target, fetch("/api/import_calib", {method: "POST", body: fd}).then(r => r.json()).then(j => {
     if (!j.ok) return alert(j.msg);
-    alert(`导入完成：${j.accepted}/${j.total} 对合格`);
+    alert(`导入完成：双目图对 ${j.accepted}/${j.total} 对合格，单目图 ${j.mono} 张`);
   }));
 };
 $("#doCalib").onclick = e => busy(e.target, post("/api/calibrate", {}).then(j => {
@@ -226,6 +231,8 @@ setInterval(async () => {
   $("#devTag").textContent = (s.cam_error ? "相机：" + s.cam_error + " · " : "") + "推理设备：" + s.device;
   $("#busyTag").textContent = s.busy ? "正在" + s.busy + "…" : "";
   $("#calibCount").textContent = s.calib_pairs;
+  $("#monoL").textContent = s.mono_left;
+  $("#monoR").textContent = s.mono_right;
   $("#liveLen").textContent = s.length ? s.length + " mm" : "-";
   $("#log").textContent = s.logs.join("\n");
 }, 700);

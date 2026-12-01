@@ -168,7 +168,10 @@ def files(p):
 def status():
     return jsonify(cam_error=st.cam_error, calib=st.calib_info, live_method=st.live_method, live_on=st.live_on,
                    fps=round(st.live_fps, 1), points=st.points, length=st.live_length, busy=st.busy,
-                   calib_pairs=len(S.list_pairs(C.CALIB_IMG_DIR)), scene_pairs=len(S.list_pairs(C.SCENE_DIR)),
+                   calib_pairs=len(S.list_pairs(C.CALIB_IMG_DIR)),
+                   mono_left=len(list(C.MONO_LEFT_DIR.glob("left_*.*"))) if C.MONO_LEFT_DIR.exists() else 0,
+                   mono_right=len(list(C.MONO_RIGHT_DIR.glob("right_*.*"))) if C.MONO_RIGHT_DIR.exists() else 0,
+                   scene_pairs=len(S.list_pairs(C.SCENE_DIR)),
                    device=DEVICE, logs=st.logs[-60:])
 
 
@@ -189,19 +192,32 @@ def task(name, fn):
 
 @app.post("/api/capture")
 def capture():
-    kind = request.json.get("kind", "scene")
+    kind = request.json.get("kind", "scene")   # mono / calib / scene
 
     def run():
         if st.frame is None:
             raise RuntimeError("没有相机画面")
         L, R = S.split_frame(st.frame)
-        folder = C.CALIB_IMG_DIR if kind == "calib" else C.SCENE_DIR
-        if kind == "calib":
-            p = (C.BOARD_COLS, C.BOARD_ROWS)
+        p = (C.BOARD_COLS, C.BOARD_ROWS)
+        okl = okr = True
+        if kind in ("calib", "mono"):
             okl = cv2.findChessboardCorners(cv2.cvtColor(L, cv2.COLOR_BGR2GRAY), p, cv2.CALIB_CB_FAST_CHECK)[0]
             okr = cv2.findChessboardCorners(cv2.cvtColor(R, cv2.COLOR_BGR2GRAY), p, cv2.CALIB_CB_FAST_CHECK)[0]
-            if not (okl and okr):
-                raise RuntimeError("左右图没有都检测到完整棋盘，换个角度再拍")
+        if kind == "mono":
+            if not (okl or okr):
+                raise RuntimeError("左右都没有检测到完整棋盘")
+            saved = []
+            for ok, side, img, d in ((okl, "left", L, C.MONO_LEFT_DIR), (okr, "right", R, C.MONO_RIGHT_DIR)):
+                if ok:
+                    d.mkdir(parents=True, exist_ok=True)
+                    i = S.next_index(d, side)
+                    cv2.imwrite(str(d / f"{side}_{i:03d}.png"), img)
+                    saved.append(f"{'左' if side == 'left' else '右'} {i:03d}")
+            st.log("已保存单目图：" + "、".join(saved))
+            return dict(saved=saved)
+        if kind == "calib" and not (okl and okr):
+            raise RuntimeError("左右图没有都检测到完整棋盘，换个角度再拍")
+        folder = C.CALIB_IMG_DIR if kind == "calib" else C.SCENE_DIR
         folder.mkdir(parents=True, exist_ok=True)
         i = S.next_index(folder)
         cv2.imwrite(str(folder / f"left_{i:03d}.png"), L)
@@ -213,7 +229,7 @@ def capture():
 
 @app.post("/api/import_calib")
 def import_calib():
-    """导入以前拍的标定图（可多选；支持 left_/right_ 图对或左右并排整帧），逐张检查合格才收下。"""
+    """导入以前拍的标定图（可多选；left_/right_ 图对、左右并排整帧、单独的单目图），逐张检查合格才收下。"""
     import tempfile
     from pathlib import Path
     from step3_calibrate import import_images
@@ -223,8 +239,8 @@ def import_calib():
         with tempfile.TemporaryDirectory() as tmp:
             for f in files:
                 f.save(str(Path(tmp) / Path(f.filename).name))
-            ok, total = import_images([tmp], log=st.log)
-        return dict(accepted=ok, total=total)
+            ok, total, mono = import_images([tmp], log=st.log)
+        return dict(accepted=ok, total=total, mono=mono)
     return task("导入标定图", run)
 
 
@@ -235,7 +251,7 @@ def calibrate():
         _, lines = cal(C.CALIB_IMG_DIR, float(request.json.get("drop", 1.0)), log=st.log)
         load_rect()
         st.matchers.clear()
-        return dict(lines=lines[:7], check="/files/calib/rectify_check.png?t=" + str(time.time()))
+        return dict(lines=lines, check="/files/calib/rectify_check.png?t=" + str(time.time()))
     return task("标定", run)
 
 

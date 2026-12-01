@@ -15,6 +15,8 @@ SQUARE_MM = 29.0                # 方格边长，毫米（以尺子实测为准�
 # ---------------- 目录 ----------------
 DATA = ROOT / "data"
 CALIB_IMG_DIR = DATA / "calib"        # 标定图：left_000.png / right_000.png
+MONO_LEFT_DIR = DATA / "mono_left"    # 单目标定图（只用于左相机内参）：left_000.png …
+MONO_RIGHT_DIR = DATA / "mono_right"  # 单目标定图（只用于右相机内参）：right_000.png …
 SCENE_DIR = DATA / "scene"            # 重建用的场景图
 OUT = ROOT / "output"
 RECT_DIR = OUT / "rectified"

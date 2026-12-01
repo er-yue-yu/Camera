@@ -41,8 +41,8 @@ def list_pairs(folder):
     return pairs
 
 
-def next_index(folder):
-    nums = [int(p.stem.split("_")[-1]) for p in Path(folder).glob("left_*.*") if p.stem.split("_")[-1].isdigit()]
+def next_index(folder, prefix="left"):
+    nums = [int(p.stem.split("_")[-1]) for p in Path(folder).glob(f"{prefix}_*.*") if p.stem.split("_")[-1].isdigit()]
     return max(nums) + 1 if nums else 0
 
 

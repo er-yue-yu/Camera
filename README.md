@@ -12,7 +12,7 @@
 ```
 config.py            相机编号、分辨率、棋盘尺寸、目录、深度范围
 stereo_core.py       公共模块：相机、标定读写、极线校正、SGBM、RAFT-Stereo、深度图、点云、测量
-step1_2_capture.py   Step 1-2  采集并切分左右图（标定图 / 场景图）
+step1_2_capture.py   Step 1-2  采集并切分左右图（单目标定图 / 双目标定图 / 场景图）
 step3_calibrate.py   Step 3    先标内参、再标外参；可导入旧图；给出合格判断
 step4_rectify.py     Step 4    极线校正，统计左右对应点行差
 step5_disparity.py   Step 4    立体匹配：SGBM 与 RAFT-Stereo，输出视差图和对比图
@@ -52,7 +52,7 @@ python web_ui.py
 
 - 画面：原始左右图 / 极线校正 / 校正左图（点两点实时测距）/ **实时深度图（米）** / 实时视差
 - **实时三维点云**：网页里拖动旋转、右键平移、滚轮缩放
-- ① 标定：拍标定图、**导入旧标定图**、一键标定并给出合格结论和校正效果图
+- ① 标定：拍单目图和双目图对、**导入旧标定图**、一键标定并给出合格结论和校正效果图
 - ② 三维重建：拍照 → SGBM 与 RAFT 对比 → 下载 PLY / PCD / OBJ / STL
 - ③ 测量：棋盘或两点连续测 N 次，一键生成误差表和误差曲线
 
@@ -60,19 +60,33 @@ python web_ui.py
 
 ## 3. 命令行流程（对应实验 Step 1-7）
 
-### Step 1-3 标定
+### Step 1-3 标定（先单目标内参，再双目标外参）
 
 ```bash
-python step1_2_capture.py calib      # 左右都检测到棋盘才能保存；空格保存，q 退出
-python step3_calibrate.py
+python step1_2_capture.py mono       # ① 单目图 → data/mono_left、data/mono_right
+python step1_2_capture.py calib      # ② 双目图对 → data/calib（左右都检测到棋盘才能保存）
+python step3_calibrate.py            # ③ 标定，终端直接给出 合格/不合格
 python step3_calibrate.py --import D:/旧标定图   # 也可以导入以前拍的图（逐张检查，合格才用）
 ```
 
-拍法：棋盘贴在硬板上**放稳再拍**（卷帘快门，晃动会让误差变大），拍 20~30 对，覆盖画面四角和中心，距离 0.4~1.2 m，上下左右倾斜 15~30°。
+图片放哪：
 
-合格标准（脚本自动判断）：双目 RMS < 1.0 px（< 0.5 px 为优秀）、基线 55~67 mm、角点覆盖九宫格至少 7 格、有效图对 ≥ 12。不合格就补拍，或删掉 `calib/calib_report.txt` 里误差大的图再标。
+| 文件夹 | 内容 | 用途 |
+|---|---|---|
+| `data/mono_left/` | `left_000.png` … | 只算左相机内参 |
+| `data/mono_right/` | `right_000.png` … | 只算右相机内参 |
+| `data/calib/` | `left_000.png` + `right_000.png` … 同编号成对 | 外参，左右图也加入各自内参 |
 
-标定顺序：先对左右相机分别 `calibrateCamera` 求内参 K 和畸变 D，再 `stereoCalibrate(CALIB_FIX_INTRINSIC)` 固定内参只求 R、T、E、F，最后 `stereoRectify` 求 R1、R2、P1、P2、Q。
+拍法（棋盘贴硬板，**放稳再拍**，卷帘快门晃动会让误差变大）：
+- **单目图**：左右各 15~25 张。棋盘只需出现在一个相机里，**尽量推到该相机画面的四角和边缘**（双目图很难拍到这些位置，畸变靠它们才估得准）；距离 0.3~1.2 m，倾斜 15~30°。mono 模式下空格保存检测到棋盘的那一侧，`l` 只存左、`r` 只存右。
+- **双目图对**：15~30 对，两个相机都要看到完整棋盘，覆盖不同远近、位置和倾斜。
+- 没拍单目图也能标定，内参就只用双目图对里的左右图。
+
+导入旧图：同名的 `left_xxx`/`right_xxx` 和 2560×720 左右并排整帧算双目图对；单独的 `left_xxx` 或 `right_xxx`（如老师示例的 left_mono、right_mono 文件夹）算单目图；只有一侧拍全棋盘的图对，那一侧转为单目图。没拍全棋盘、模糊、分辨率不对的自动剔除。
+
+合格标准（脚本自动判断）：左/右内参 RMS < 1.0 px、双目 RMS < 1.0 px（< 0.5 px 为优秀）、基线 55~67 mm、左右各自角点覆盖九宫格至少 7 格、有效双目图对 ≥ 10。误差超过 `--drop`（默认 1.0 px）的单张/单对会自动剔除后重标，每张误差写在 `calib/calib_report.txt`。
+
+标定顺序：① 左右相机分别 `calibrateCamera` 求内参 K 和畸变 D（单目图 + 双目图中该侧的图）；② `stereoCalibrate(CALIB_FIX_INTRINSIC)` 固定内参，只用双目图对求 R、T、E、F；③ `stereoRectify` 求 R1、R2、P1、P2、Q。先内参后外参的原因：外参只有 6 个自由度，如果和内参、畸变一起优化，误差会在它们之间互相“抵消”，得到看似 RMS 小但基线、焦距不对的解；先用大量单目图把内参定准，再只解外参更稳定。
 
 ### Step 4-7 重建
 
