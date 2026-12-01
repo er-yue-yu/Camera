@@ -71,7 +71,7 @@
     <h2>实时三维点云 <span class="muted">（鼠标左键旋转、右键平移、滚轮缩放）</span></h2>
     <div class="row">
       <button id="cloudBtn">开始实时点云</button>
-      <label>点间隔 <select id="cloudStep"><option>2</option><option selected>3</option><option>4</option><option>6</option></select></label>
+      <label>点间隔 <select id="cloudStep"><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></label>
       <span class="muted" id="cloudInfo"></span>
     </div>
     <div id="cloud"></div>
@@ -251,12 +251,15 @@ async function loadThree() {
   }
   return false;
 }
-let renderer, scene, camera, controls, points;
+let renderer, scene, camera, controls, points, posAttr, colAttr, dirty = true, lastTs = "";
+const MAX_PTS = 60000;
 async function initCloud() {
   if (renderer) return true;
   if (!await loadThree()) { alert("three.js 加载失败（需要联网）"); return false; }
   const el = $("#cloud");
-  renderer = new THREE.WebGLRenderer({antialias: true});
+  // 不开抗锯齿、像素比固定 1，减轻显卡负担
+  renderer = new THREE.WebGLRenderer({antialias: false, powerPreference: "high-performance"});
+  renderer.setPixelRatio(1);
   renderer.setSize(el.clientWidth, el.clientHeight);
   el.appendChild(renderer.domElement);
   scene = new THREE.Scene();
@@ -270,6 +273,7 @@ async function initCloud() {
                         target.y - sph.r * Math.cos(sph.ph),
                         target.z + sph.r * Math.sin(sph.ph) * Math.cos(sph.th));
     camera.lookAt(target);
+    dirty = true;
   };
   upd();
   el.oncontextmenu = e => e.preventDefault();
@@ -283,29 +287,44 @@ async function initCloud() {
     upd();
   });
   el.onwheel = e => { e.preventDefault(); sph.r = Math.max(0.05, sph.r * (e.deltaY > 0 ? 1.1 : 0.9)); upd(); };
-  points = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({size: 0.003, vertexColors: true}));
+  // 预先分配固定大小的缓冲区，之后每帧只改内容（以前每帧新建缓冲区，旧的不释放，显存越吃越多）
+  const g = new THREE.BufferGeometry();
+  posAttr = new THREE.BufferAttribute(new Float32Array(MAX_PTS * 3), 3).setUsage(THREE.DynamicDrawUsage);
+  colAttr = new THREE.BufferAttribute(new Uint8Array(MAX_PTS * 3), 3, true).setUsage(THREE.DynamicDrawUsage);
+  g.setAttribute("position", posAttr);
+  g.setAttribute("color", colAttr);
+  g.setDrawRange(0, 0);
+  points = new THREE.Points(g, new THREE.PointsMaterial({size: 0.003, vertexColors: true}));
+  points.frustumCulled = false;
   scene.add(points);
-  (function loop() { requestAnimationFrame(loop); renderer.render(scene, camera); })();
+  // 只有点云更新或视角变化时才重画，不再 60 fps 空转
+  (function loop() {
+    requestAnimationFrame(loop);
+    if (dirty) { renderer.render(scene, camera); dirty = false; }
+  })();
   return true;
 }
 async function pullCloud() {
   if (!cloudOn) return;
+  const t0 = performance.now();
   try {
-    const buf = await (await fetch("/api/cloud?step=" + $("#cloudStep").value)).arrayBuffer();
-    if (buf.byteLength >= 4) {
-      const n = new Uint32Array(buf, 0, 1)[0];
-      const xyz = new Float32Array(buf, 4, n * 3);
-      const rgb8 = new Uint8Array(buf, 4 + n * 12, n * 3);
-      const rgb = new Float32Array(n * 3);
-      for (let i = 0; i < n * 3; i++) rgb[i] = rgb8[i] / 255;
-      const g = points.geometry;
-      g.setAttribute("position", new THREE.BufferAttribute(xyz.slice(), 3));
-      g.setAttribute("color", new THREE.BufferAttribute(rgb, 3));
-      g.computeBoundingSphere();
+    const res = await fetch(`/api/cloud?step=${$("#cloudStep").value}&max=${MAX_PTS}&since=${lastTs}`);
+    if (res.status === 200) {
+      lastTs = res.headers.get("X-Ts") || "";
+      const buf = await res.arrayBuffer();
+      const n = Math.min(new Uint32Array(buf, 0, 1)[0], MAX_PTS);
+      posAttr.array.set(new Float32Array(buf, 4, n * 3));
+      colAttr.array.set(new Uint8Array(buf, 4 + n * 12, n * 3));
+      posAttr.clearUpdateRanges ? (posAttr.clearUpdateRanges(), posAttr.addUpdateRange(0, n * 3)) : null;
+      colAttr.clearUpdateRanges ? (colAttr.clearUpdateRanges(), colAttr.addUpdateRange(0, n * 3)) : null;
+      posAttr.needsUpdate = colAttr.needsUpdate = true;
+      points.geometry.setDrawRange(0, n);
+      dirty = true;
       $("#cloudInfo").textContent = n + " 点";
     }
   } catch (e) { console.warn(e); }
-  setTimeout(pullCloud, 150);
+  // 至少间隔 200 ms 再取下一帧（约 5 fps），页面切到后台时停更
+  setTimeout(pullCloud, document.hidden ? 1000 : Math.max(50, 200 - (performance.now() - t0)));
 }
 $("#cloudBtn").onclick = async e => {
   if (!cloudOn && !await initCloud()) return;
