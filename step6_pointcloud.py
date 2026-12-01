@@ -38,7 +38,8 @@ def main():
 
     if a.show and last:
         import open3d as o3d
-        pcd = o3d.io.read_point_cloud(str(last))
+        from stereo_core import o3d_read
+        pcd = o3d_read(o3d.io.read_point_cloud, last)
         pcd.transform([[1, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 0], [0, 0, 0, 1]])  # 翻转成 Y 向上，便于观察
         o3d.visualization.draw_geometries([pcd], window_name=last.name)
     print(f"点云在 {C.CLOUD_DIR}，也可以用 CloudCompare 打开")

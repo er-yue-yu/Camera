@@ -71,8 +71,8 @@ def main():
                 cv2.imwrite(str(C.MONO_RIGHT_DIR / f"right_{nR:03d}.png"), right)
                 print(f"已保存单目右 right_{nR:03d}.png"); nR += 1
         elif key == ord(" ") and found:
-            cv2.imwrite(str(dirs[0] / f"left_{idx:03d}.png"), left)
-            cv2.imwrite(str(dirs[0] / f"right_{idx:03d}.png"), right)
+            if not (cv2.imwrite(str(dirs[0] / f"left_{idx:03d}.png"), left) and cv2.imwrite(str(dirs[0] / f"right_{idx:03d}.png"), right)):
+                raise RuntimeError("保存失败")
             print(f"已保存 left_{idx:03d}.png / right_{idx:03d}.png")
             idx += 1
     if det:

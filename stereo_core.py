@@ -10,6 +10,74 @@ import numpy as np
 
 import config as C
 
+# ---------------------------------------------------------------------------
+# Windows 下 cv2.imread / cv2.imwrite / cv2.FileStorage 不支持中文路径：
+# 写入会“静默失败”（返回 False 但不报错），读取返回 None。
+# 这里统一换成先编码再用 numpy 读写文件的版本；所有脚本都 import 本模块，因此全局生效。
+# ---------------------------------------------------------------------------
+_cv_imread, _cv_imwrite = cv2.imread, cv2.imwrite
+
+
+def imread(path, flags=cv2.IMREAD_COLOR):
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except (FileNotFoundError, OSError):
+        return None
+    return cv2.imdecode(data, flags) if data.size else None
+
+
+def imwrite(path, img, params=None):
+    path = Path(path)
+    ok, buf = cv2.imencode(path.suffix or ".png", img, params or [])
+    if not ok:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buf.tofile(str(path))
+    return True
+
+
+cv2.imread, cv2.imwrite = imread, imwrite
+
+
+def o3d_write(fn, path, obj):
+    """open3d 写文件（中文路径失败时先写到临时英文目录再移动过去）。fn 如 o3d.io.write_point_cloud。"""
+    import shutil
+    import tempfile
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if fn(str(path), obj) and path.exists():
+            return True
+    except Exception:
+        pass
+    tmp = Path(tempfile.mkdtemp(dir=_ascii_tmp())) / ("x" + path.suffix)
+    ok = fn(str(tmp), obj)
+    if ok:
+        shutil.move(str(tmp), str(path))
+    return ok
+
+
+def o3d_read(fn, path):
+    """open3d 读文件（中文路径时先复制到临时英文目录）。fn 如 o3d.io.read_point_cloud。"""
+    import shutil
+    import tempfile
+    path = Path(path)
+    if str(path).isascii():
+        return fn(str(path))
+    tmp = Path(tempfile.mkdtemp(dir=_ascii_tmp())) / ("x" + path.suffix)
+    shutil.copy(str(path), str(tmp))
+    return fn(str(tmp))
+
+
+def _ascii_tmp():
+    import tempfile
+    t = tempfile.gettempdir()
+    if t.isascii():
+        return t
+    d = Path(os.environ.get("SystemDrive", "C:") + "\\stereo_tmp") if sys.platform.startswith("win") else Path("/tmp/stereo_tmp")
+    d.mkdir(exist_ok=True)
+    return str(d)
+
 
 # =============================== 相机 ===============================
 def _fourcc(cap):
@@ -166,20 +234,21 @@ CALIB_KEYS = ["left_camera_matrix", "left_distortion_coefficients",
 def save_calib(path, calib):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_WRITE)
+    fs = cv2.FileStorage(".xml", cv2.FILE_STORAGE_WRITE | cv2.FILE_STORAGE_MEMORY)  # 先写到内存，支持中文路径
     for k in ["rms_reprojection_error", "image_width", "image_height"]:
         if k in calib:
             fs.write(k, float(calib[k]) if "rms" in k else int(calib[k]))
     for k in CALIB_KEYS + ["validPixROI1", "validPixROI2"]:
         if k in calib:
             fs.write(k, np.asarray(calib[k], dtype=np.float64))
-    fs.release()
+    path.write_text(fs.releaseAndGetString(), encoding="utf-8")
 
 
 def load_calib(path=C.CALIB_FILE):
-    fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_READ)
-    if not fs.isOpened():
+    path = Path(path)
+    if not path.exists():
         raise FileNotFoundError(f"找不到标定文件 {path}，请先运行 step3_calibrate.py")
+    fs = cv2.FileStorage(path.read_text(encoding="utf-8"), cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
     c = {}
     for k in CALIB_KEYS:
         c[k] = fs.getNode(k).mat()

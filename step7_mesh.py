@@ -9,10 +9,11 @@ import numpy as np
 import open3d as o3d
 
 import config as C
+from stereo_core import o3d_read, o3d_write   # 支持中文路径
 
 
 def build_mesh(path, voxel=0.002, depth=9, density_q=0.05, log=print):
-    pcd = o3d.io.read_point_cloud(str(path))
+    pcd = o3d_read(o3d.io.read_point_cloud, path)
     log(f"读入 {len(pcd.points)} 点")
     pcd = pcd.voxel_down_sample(voxel)
     pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
@@ -29,10 +30,10 @@ def build_mesh(path, voxel=0.002, depth=9, density_q=0.05, log=print):
 
     C.MESH_DIR.mkdir(parents=True, exist_ok=True)
     stem = C.MESH_DIR / path.stem
-    o3d.io.write_point_cloud(str(stem) + "_clean.ply", pcd)
-    o3d.io.write_triangle_mesh(str(stem) + "_mesh.ply", mesh)
-    o3d.io.write_triangle_mesh(str(stem) + "_mesh.obj", mesh)
-    o3d.io.write_triangle_mesh(str(stem) + "_mesh.stl", mesh)  # STL 不带颜色
+    o3d_write(o3d.io.write_point_cloud, str(stem) + "_clean.ply", pcd)
+    o3d_write(o3d.io.write_triangle_mesh, str(stem) + "_mesh.ply", mesh)
+    o3d_write(o3d.io.write_triangle_mesh, str(stem) + "_mesh.obj", mesh)
+    o3d_write(o3d.io.write_triangle_mesh, str(stem) + "_mesh.stl", mesh)  # STL 不带颜色
     log(f"已导出 {stem.name}_mesh.ply / .obj / .stl")
     return mesh
 
