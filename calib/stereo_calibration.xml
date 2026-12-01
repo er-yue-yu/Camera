@@ -1,0 +1,102 @@
+<?xml version="1.0"?>
+<opencv_storage>
+<rms_reprojection_error>2.9540984101290775</rms_reprojection_error>
+<image_width>1280</image_width>
+<image_height>720</image_height>
+<left_camera_matrix type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    1327.1413623730227 0. 614.77411148105205 0. 1323.4486444026427
+    374.98235424500814 0. 0. 1.</data></left_camera_matrix>
+<left_distortion_coefficients type_id="opencv-matrix">
+  <rows>1</rows>
+  <cols>5</cols>
+  <dt>d</dt>
+  <data>
+    -0.51463992553943472 0.33157584892009156 -0.0064653295954935448
+    0.015938591630349788 -0.1889571318623936</data></left_distortion_coefficients>
+<right_camera_matrix type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    1354.6777594413413 0. 693.82062200074529 0. 1344.330675570634
+    376.83516289818823 0. 0. 1.</data></right_camera_matrix>
+<right_distortion_coefficients type_id="opencv-matrix">
+  <rows>1</rows>
+  <cols>5</cols>
+  <dt>d</dt>
+  <data>
+    -0.53954609378231921 0.57308246883698011 -0.0050558016789254501
+    0.0026036914012368012 -0.97631366406461406</data></right_distortion_coefficients>
+<rotation_matrix type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    0.99845217395480856 0.00061644615260993867 -0.055613634291040534
+    -0.00035436086024701687 0.99998878687157911 0.004722346819981924
+    0.055615921760745743 -0.0046953301532906928 0.99844119662674891</data></rotation_matrix>
+<translation_vector type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>1</cols>
+  <dt>d</dt>
+  <data>
+    -0.06048104211920554 -0.00063299011872347587 0.0057607989940371565</data></translation_vector>
+<essential_matrix type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    -3.3162927231012842e-05 -0.0057577622998670518
+    -0.00065920790240122154 0.0091155911858231756
+    -0.00028042723838891676 0.060066385098253801 0.00065344247424536461
+    -0.060479973733189904 -0.00032081533789335279</data></essential_matrix>
+<fundamental_matrix type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    -5.575176058466353e-08 -9.7066540563430635e-06 0.0022033268475629571
+    1.5442601356147067e-05 -4.763935876882089e-07 0.12573172884410924
+    -0.0042924753170167354 -0.13120797832759387 1.</data></fundamental_matrix>
+<R1 type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    0.98862265503635405 0.011476913239001164 -0.14997841981890073
+    -0.01110261593694048 0.99993281000490342 0.0033327758782459079
+    0.15000659274920816 -0.0016297049433141074 0.98868365324484397</data></R1>
+<R2 type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    0.99544035903238903 0.010418205258503066 -0.094815360615567168
+    -0.010654374064094327 0.99994127048599735 -0.0019849161574046169
+    0.094789112891569466 0.002986063971396293 0.99549289675978503</data></R2>
+<P1 type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>4</cols>
+  <dt>d</dt>
+  <data>
+    1941.1351369109175 0. 1172.0303115844727 0. 0. 1941.1351369109175
+    210.61871337890625 0. 0. 0. 1. 0.</data></P1>
+<P2 type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>4</cols>
+  <dt>d</dt>
+  <data>
+    1941.1351369109175 0. 1172.0303115844727 -117.93963838144828 0.
+    1941.1351369109175 210.61871337890625 0. 0. 0. 1. 0.</data></P2>
+<Q type_id="opencv-matrix">
+  <rows>4</rows>
+  <cols>4</cols>
+  <dt>d</dt>
+  <data>
+    1. 0. 0. -1172.0303115844727 0. 1. 0. -210.61871337890625 0. 0. 0.
+    1941.1351369109175 0. 0. 16.45871704840037 0.</data></Q>
+</opencv_storage>

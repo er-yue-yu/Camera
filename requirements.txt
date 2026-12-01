@@ -1,0 +1,9 @@
+# Python 3.10 ~ 3.12
+# PyTorch 请先单独安装 CUDA 版（见 README），不要用这里的 CPU 版
+numpy
+opencv-contrib-python>=4.8   # 含 ximgproc（SGBM 的 WLS 滤波）；装前先 pip uninstall opencv-python
+scipy
+opt_einsum
+matplotlib
+flask
+open3d>=0.17

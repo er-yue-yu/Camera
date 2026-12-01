@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双目三维重建与测量</title>
+<style>
+  :root { --bg:#f5f7fa; --card:#fff; --line:#e3e8ef; --main:#2563eb; --text:#1f2937; --sub:#6b7280; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Microsoft YaHei",system-ui,sans-serif; background:var(--bg); color:var(--text); font-size:14px; }
+  header { padding:12px 20px; background:#fff; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; }
+  header h1 { font-size:18px; margin:0; }
+  header .tag { color:var(--sub); font-size:13px; }
+  main { display:grid; grid-template-columns: minmax(0,1.6fr) minmax(360px,1fr); gap:16px; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 10px; }
+  .tabs button { margin-right:6px; }
+  button { background:#fff; border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
+  button.primary { background:var(--main); color:#fff; border-color:var(--main); }
+  button.on { background:#e0e9ff; border-color:var(--main); color:var(--main); }
+  button:disabled { opacity:.5; cursor:wait; }
+  #view { width:100%; display:block; border-radius:6px; background:#000; margin-top:10px; cursor:crosshair; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  .muted { color:var(--sub); font-size:12px; }
+  select, input { padding:5px 6px; border:1px solid var(--line); border-radius:6px; font-size:13px; }
+  input[type=number] { width:80px; }
+  #log { height:180px; overflow:auto; background:#0f172a; color:#cbd5e1; font:12px/1.5 Consolas,monospace; padding:8px; border-radius:6px; white-space:pre-wrap; }
+  #cloud { width:100%; height:380px; border-radius:6px; background:#111; }
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  th, td { border:1px solid var(--line); padding:4px 6px; text-align:center; }
+  th { background:#f1f5f9; }
+  .imgs img { width:100%; border:1px solid var(--line); border-radius:6px; margin-top:6px; }
+  .big { font-size:22px; font-weight:bold; color:var(--main); }
+  a { color:var(--main); }
+</style>
+</head>
+<body>
+<header>
+  <h1>双目三维重建与测量</h1>
+  <span class="tag" id="calibTag">标定：-</span>
+  <span class="tag" id="devTag"></span>
+  <span class="tag" id="busyTag" style="color:#d97706"></span>
+</header>
+<main>
+<section>
+  <div class="card">
+    <div class="tabs">
+      <button data-v="raw" class="on">原始左右图</button>
+      <button data-v="rect">极线校正</button>
+      <button data-v="left">校正左图（点击取点测量）</button>
+      <button data-v="depth">实时深度图</button>
+      <button data-v="disp">实时视差</button>
+      <select id="liveMethod" title="实时视差 / 实时点云使用的算法">
+        <option value="realtime">RAFT-Stereo 实时版</option>
+        <option value="raft">RAFT-Stereo 精度版</option>
+        <option value="sgbm">SGBM</option>
+      </select>
+      <select id="liveScale" title="RAFT 推理分辨率：缩小更快">
+        <option value="1">全分辨率</option>
+        <option value="0.5">0.5 倍（更快）</option>
+      </select>
+    </div>
+    <img id="view" src="/stream?view=raw">
+    <div class="row">
+      <span class="muted" id="viewTip">原始画面</span>
+      <span>两点实时长度：<span class="big" id="liveLen">-</span></span>
+      <button id="clearPts">清除测量点</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>实时三维点云 <span class="muted">（鼠标左键旋转、右键平移、滚轮缩放）</span></h2>
+    <div class="row">
+      <button id="cloudBtn">开始实时点云</button>
+      <label>点间隔 <select id="cloudStep"><option>2</option><option selected>3</option><option>4</option><option>6</option></select></label>
+      <span class="muted" id="cloudInfo"></span>
+    </div>
+    <div id="cloud"></div>
+  </div>
+</section>
+
+<section>
+  <div class="card">
+    <h2>① 标定（Step 1-3）</h2>
+    <div class="muted">棋盘 8×5 内角点、方格 29 mm。棋盘放稳，拍 20~30 对，覆盖四角、远近和不同倾斜。</div>
+    <div class="row">
+      <button id="capCalib">拍一对标定图</button>
+      <span>已拍 <b id="calibCount">0</b> 对</span>
+      <button class="primary" id="doCalib">开始标定</button>
+    </div>
+    <div class="row">
+      <label>导入旧标定图 <input type="file" id="impFiles" multiple accept="image/*"></label>
+      <button id="doImport">导入并检查</button>
+    </div>
+    <div class="muted">支持 left_xxx / right_xxx 图对，或 2560×720 左右并排整帧；不合格的（没拍全棋盘、模糊、分辨率不对）自动剔除，原因见日志。</div>
+    <div id="calibOut" class="muted"></div>
+    <div class="imgs" id="calibImg"></div>
+  </div>
+
+  <div class="card">
+    <h2>② 三维重建（Step 4-7）</h2>
+    <div class="row">
+      <select id="reMethod">
+        <option value="both">SGBM + RAFT-Stereo 对比</option>
+        <option value="raft">只用 RAFT-Stereo</option>
+        <option value="sgbm">只用 SGBM</option>
+      </select>
+      <label><input type="checkbox" id="reMesh" checked> 生成三角网格</label>
+      <button class="primary" id="doRecon">拍照并重建</button>
+    </div>
+    <div id="reOut"></div>
+  </div>
+
+  <div class="card">
+    <h2>③ 测量精度验证</h2>
+    <div class="row">
+      <select id="mMode">
+        <option value="board">棋盘（真值 宽203 / 高116 mm）</option>
+        <option value="points">两点（先在校正左图上点两个端点）</option>
+      </select>
+      <select id="mMethod"><option value="raft">RAFT-Stereo</option><option value="sgbm">SGBM</option></select>
+    </div>
+    <div class="row">
+      <label>次数 <input type="number" id="mN" value="20" min="2"></label>
+      <label>真值(mm) <input type="number" id="mTrue" step="0.1" placeholder="两点模式填"></label>
+      <button class="primary" id="doMeasure">连续测量</button>
+      <button id="doReport">生成误差表和图</button>
+    </div>
+    <div class="muted">在 0.4 / 0.6 / 0.8 / 1.0 m 等不同距离各测一组；同一位置的多次结果就是重复精度。</div>
+    <div id="mOut"></div>
+  </div>
+
+  <div class="card">
+    <h2>日志</h2>
+    <div id="log"></div>
+  </div>
+</section>
+</main>
+
+<script type="module">
+const $ = s => document.querySelector(s);
+let view = "raw", pts = [];
+
+async function post(url, data = {}) {
+  const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+  const j = await r.json();
+  if (!j.ok) alert(j.msg || "失败");
+  return j;
+}
+function busy(btn, p) { btn.disabled = true; return p.finally(() => btn.disabled = false); }
+
+// ---------------- 画面切换 ----------------
+const tips = {raw: "原始画面（左 | 右）", rect: "校正后左右对应点在同一条绿线上",
+              left: "在图上点击两个点，实时显示两点三维距离", disp: "实时视差（像素）：越亮越近",
+              depth: "实时深度图（米）：红近蓝远，右侧为刻度"};
+const liveViews = ["disp", "depth", "left"];
+const liveCfg = () => ({method: $("#liveMethod").value, scale: +$("#liveScale").value});
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  view = b.dataset.v;
+  document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
+  $("#view").src = "/stream?view=" + view + "&t=" + Date.now();
+  $("#viewTip").textContent = tips[view];
+  post("/api/live", {on: liveViews.includes(view) || cloudOn, ...liveCfg()});
+});
+$("#liveMethod").onchange = $("#liveScale").onchange = () => post("/api/live", {on: liveViews.includes(view) || cloudOn, ...liveCfg()});
+$("#view").onclick = e => {
+  if (!liveViews.includes(view)) return;
+  if (view === "depth") return alert("请在“校正左图”或“实时视差”上取点");
+  const img = e.target, r = img.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * img.naturalWidth, y = (e.clientY - r.top) / r.height * img.naturalHeight;
+  pts.push([x, y]); pts = pts.slice(-2);
+  post("/api/points", {points: pts});
+};
+$("#clearPts").onclick = () => { pts = []; post("/api/points", {points: []}); };
+
+// ---------------- 标定 ----------------
+$("#capCalib").onclick = e => busy(e.target, post("/api/capture", {kind: "calib"}));
+$("#doImport").onclick = e => {
+  const fs = $("#impFiles").files;
+  if (!fs.length) return alert("先选择图片（可多选）");
+  const fd = new FormData();
+  for (const f of fs) fd.append("files", f);
+  busy(e.target, fetch("/api/import_calib", {method: "POST", body: fd}).then(r => r.json()).then(j => {
+    if (!j.ok) return alert(j.msg);
+    alert(`导入完成：${j.accepted}/${j.total} 对合格`);
+  }));
+};
+$("#doCalib").onclick = e => busy(e.target, post("/api/calibrate", {}).then(j => {
+  if (!j.ok) return;
+  $("#calibOut").innerHTML = j.lines.join("<br>");
+  $("#calibImg").innerHTML = `<img src="${j.check}">`;
+}));
+
+// ---------------- 重建 ----------------
+$("#doRecon").onclick = e => busy(e.target, post("/api/reconstruct",
+  {method: $("#reMethod").value, mesh: $("#reMesh").checked}).then(j => {
+  if (!j.ok) return;
+  let h = `<div class="imgs"><img src="${j.rect}"></div><table><tr><th>方法</th><th>耗时</th><th>有效像素</th><th>点数</th><th>下载</th></tr>`;
+  for (const r of j.results)
+    h += `<tr><td>${r.name}</td><td>${r.ms} ms</td><td>${r.valid}%</td><td>${r.points}</td>
+          <td><a href="${r.ply}" download>PLY</a> <a href="${r.pcd}" download>PCD</a></td></tr>`;
+  h += "</table><div class='imgs'>" + j.results.map(r => `<img src="${r.disp}" title="${r.name}">`).join("") + "</div>";
+  if (j.mesh) h += `<div class="row">三角网格：<a href="${j.mesh.ply}" download>PLY</a><a href="${j.mesh.obj}" download>OBJ</a><a href="${j.mesh.stl}" download>STL</a></div>`;
+  $("#reOut").innerHTML = h;
+}));
+
+// ---------------- 测量 ----------------
+$("#doMeasure").onclick = e => busy(e.target, post("/api/measure", {
+  mode: $("#mMode").value, method: $("#mMethod").value, n: +$("#mN").value, true_mm: $("#mTrue").value}));
+$("#doReport").onclick = e => busy(e.target, post("/api/report", {}).then(j => {
+  if (!j.ok) return;
+  const names = {method: "方法", item: "测量项", depth_m: "距离(m)", n: "次数", true_mm: "真值", mean_mm: "均值",
+                 error_mm: "误差(mm)", rel_error_pct: "相对误差(%)", std_mm: "σ(mm)", range_mm: "极差"};
+  const ks = Object.keys(names);
+  let h = "<table><tr>" + ks.map(k => `<th>${names[k]}</th>`).join("") + "</tr>";
+  for (const r of j.rows) h += "<tr>" + ks.map(k => `<td>${r[k]}</td>`).join("") + "</tr>";
+  h += `</table><div class="row"><a href="${j.csv}" download>下载原始记录 CSV</a></div><div class="imgs">` +
+       j.images.map(s => `<img src="${s}" onerror="this.remove()">`).join("") + "</div>";
+  $("#mOut").innerHTML = h;
+}));
+
+// ---------------- 状态轮询 ----------------
+setInterval(async () => {
+  const s = await (await fetch("/api/status")).json();
+  const c = s.calib;
+  $("#calibTag").textContent = c.error ? "标定：未找到标定文件" : `标定 RMS ${c.rms} px · 基线 ${c.baseline_mm} mm · f ${c.f_px} px`;
+  $("#devTag").textContent = (s.cam_error ? "相机：" + s.cam_error + " · " : "") + "推理设备：" + s.device;
+  $("#busyTag").textContent = s.busy ? "正在" + s.busy + "…" : "";
+  $("#calibCount").textContent = s.calib_pairs;
+  $("#liveLen").textContent = s.length ? s.length + " mm" : "-";
+  $("#log").textContent = s.logs.join("\n");
+}, 700);
+
+// ---------------- 实时点云（three.js） ----------------
+let THREE, OrbitControls, cloudOn = false;
+async function loadThree() {
+  const cdns = ["https://cdn.jsdelivr.net/npm/three@0.160.0", "https://unpkg.com/three@0.160.0",
+                "https://cdn.staticfile.net/three.js/0.160.0"];
+  for (const c of cdns) {
+    try {
+      THREE = await import(c + "/build/three.module.js");
+      window.THREE_BASE = c;
+      return true;
+    } catch (e) { console.warn(c, e); }
+  }
+  return false;
+}
+let renderer, scene, camera, controls, points;
+async function initCloud() {
+  if (renderer) return true;
+  if (!await loadThree()) { alert("three.js 加载失败（需要联网）"); return false; }
+  const el = $("#cloud");
+  renderer = new THREE.WebGLRenderer({antialias: true});
+  renderer.setSize(el.clientWidth, el.clientHeight);
+  el.appendChild(renderer.domElement);
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(60, el.clientWidth / el.clientHeight, 0.01, 50);
+  camera.position.set(0, 0, 0); camera.up.set(0, -1, 0); camera.lookAt(0, 0, 1);
+  // 简单轨道控制（不依赖额外文件）：左键旋转，右键平移，滚轮缩放
+  const target = new THREE.Vector3(0, 0, 0.8);
+  let sph = {r: 0.8, th: Math.PI, ph: Math.PI / 2}, drag = null;
+  const upd = () => {
+    camera.position.set(target.x + sph.r * Math.sin(sph.ph) * Math.sin(sph.th),
+                        target.y - sph.r * Math.cos(sph.ph),
+                        target.z + sph.r * Math.sin(sph.ph) * Math.cos(sph.th));
+    camera.lookAt(target);
+  };
+  upd();
+  el.oncontextmenu = e => e.preventDefault();
+  el.onmousedown = e => drag = {b: e.button, x: e.clientX, y: e.clientY};
+  window.addEventListener("mouseup", () => drag = null);
+  window.addEventListener("mousemove", e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.b === 0) { sph.th -= dx * 0.005; sph.ph = Math.min(Math.PI - 0.05, Math.max(0.05, sph.ph + dy * 0.005)); }
+    else { target.x -= dx * 0.001 * sph.r; target.y -= dy * 0.001 * sph.r; }
+    upd();
+  });
+  el.onwheel = e => { e.preventDefault(); sph.r = Math.max(0.05, sph.r * (e.deltaY > 0 ? 1.1 : 0.9)); upd(); };
+  points = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({size: 0.003, vertexColors: true}));
+  scene.add(points);
+  (function loop() { requestAnimationFrame(loop); renderer.render(scene, camera); })();
+  return true;
+}
+async function pullCloud() {
+  if (!cloudOn) return;
+  try {
+    const buf = await (await fetch("/api/cloud?step=" + $("#cloudStep").value)).arrayBuffer();
+    if (buf.byteLength >= 4) {
+      const n = new Uint32Array(buf, 0, 1)[0];
+      const xyz = new Float32Array(buf, 4, n * 3);
+      const rgb8 = new Uint8Array(buf, 4 + n * 12, n * 3);
+      const rgb = new Float32Array(n * 3);
+      for (let i = 0; i < n * 3; i++) rgb[i] = rgb8[i] / 255;
+      const g = points.geometry;
+      g.setAttribute("position", new THREE.BufferAttribute(xyz.slice(), 3));
+      g.setAttribute("color", new THREE.BufferAttribute(rgb, 3));
+      g.computeBoundingSphere();
+      $("#cloudInfo").textContent = n + " 点";
+    }
+  } catch (e) { console.warn(e); }
+  setTimeout(pullCloud, 150);
+}
+$("#cloudBtn").onclick = async e => {
+  if (!cloudOn && !await initCloud()) return;
+  cloudOn = !cloudOn;
+  e.target.textContent = cloudOn ? "停止实时点云" : "开始实时点云";
+  await post("/api/live", {on: cloudOn || liveViews.includes(view), ...liveCfg()});
+  pullCloud();
+};
+</script>
+</body>
+</html>

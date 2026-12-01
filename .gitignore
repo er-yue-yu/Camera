@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+weights/*.pth
+data/
+output/
+calib/calib_report.txt
+calib/rectify_check.png

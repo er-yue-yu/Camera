@@ -1,0 +1,378 @@
+"""双目三维重建公共模块：相机、标定读写、极线校正、立体匹配（SGBM / RAFT-Stereo）、点云与测量。"""
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+import config as C
+
+
+# =============================== 相机 ===============================
+def open_camera(index=C.CAM_INDEX):
+    """打开左右并排输出的双目相机（Windows 用 DirectShow，其他系统用默认后端）。"""
+    api = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY
+    cap = cv2.VideoCapture(index, api)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, C.FRAME_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, C.FRAME_H)
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开摄像头 {index}，试试 --cam 0 / 2")
+    return cap
+
+
+def split_frame(frame):
+    """把一帧切成左、右两张图。"""
+    if frame.shape[1] != C.FRAME_W or frame.shape[0] != C.FRAME_H:
+        frame = cv2.resize(frame, (C.FRAME_W, C.FRAME_H))
+    w = frame.shape[1] // 2
+    return frame[:, :w].copy(), frame[:, w:].copy()
+
+
+def list_pairs(folder):
+    """返回 folder 中按编号配对的 (left, right) 路径列表。"""
+    folder = Path(folder)
+    pairs = []
+    for lf in sorted(folder.glob("left_*.*")):
+        rf = lf.with_name(lf.name.replace("left_", "right_", 1))
+        if rf.exists():
+            pairs.append((lf, rf))
+    return pairs
+
+
+def next_index(folder):
+    nums = [int(p.stem.split("_")[-1]) for p in Path(folder).glob("left_*.*") if p.stem.split("_")[-1].isdigit()]
+    return max(nums) + 1 if nums else 0
+
+
+# =============================== 标定读写 ===============================
+CALIB_KEYS = ["left_camera_matrix", "left_distortion_coefficients",
+              "right_camera_matrix", "right_distortion_coefficients",
+              "rotation_matrix", "translation_vector", "essential_matrix", "fundamental_matrix",
+              "R1", "R2", "P1", "P2", "Q"]
+
+
+def save_calib(path, calib):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_WRITE)
+    for k in ["rms_reprojection_error", "image_width", "image_height"]:
+        if k in calib:
+            fs.write(k, float(calib[k]) if "rms" in k else int(calib[k]))
+    for k in CALIB_KEYS + ["validPixROI1", "validPixROI2"]:
+        if k in calib:
+            fs.write(k, np.asarray(calib[k], dtype=np.float64))
+    fs.release()
+
+
+def load_calib(path=C.CALIB_FILE):
+    fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_READ)
+    if not fs.isOpened():
+        raise FileNotFoundError(f"找不到标定文件 {path}，请先运行 step3_calibrate.py")
+    c = {}
+    for k in CALIB_KEYS:
+        c[k] = fs.getNode(k).mat()
+    for k in ["rms_reprojection_error", "image_width", "image_height"]:
+        n = fs.getNode(k)
+        if not n.empty():
+            c[k] = n.real()
+    fs.release()
+    c["image_size"] = (int(c.get("image_width", C.IMG_W)), int(c.get("image_height", C.IMG_H)))
+    return c
+
+
+class Rectifier:
+    """用标定结果做畸变校正 + 极线校正（左右图对应点落在同一行）。"""
+
+    def __init__(self, calib):
+        self.c = calib
+        size = calib["image_size"]
+        self.m1 = cv2.initUndistortRectifyMap(calib["left_camera_matrix"], calib["left_distortion_coefficients"],
+                                              calib["R1"], calib["P1"], size, cv2.CV_16SC2)
+        self.m2 = cv2.initUndistortRectifyMap(calib["right_camera_matrix"], calib["right_distortion_coefficients"],
+                                              calib["R2"], calib["P2"], size, cv2.CV_16SC2)
+        Q = calib["Q"]
+        self.Q = Q
+        self.f = float(Q[2, 3])                     # 校正后焦距（像素）
+        self.baseline = float(1.0 / abs(Q[3, 2]))   # 基线（米）
+        self.cx, self.cy = float(-Q[0, 3]), float(-Q[1, 3])
+        self.doffs = float(Q[3, 3] / Q[3, 2]) if Q[3, 2] else 0.0  # 左右主点差（CALIB_ZERO_DISPARITY 时为 0）
+
+    def __call__(self, left, right):
+        return (cv2.remap(left, *self.m1, cv2.INTER_LINEAR),
+                cv2.remap(right, *self.m2, cv2.INTER_LINEAR))
+
+
+def draw_epilines(left, right, step=40):
+    both = np.hstack([left, right])
+    for y in range(step // 2, both.shape[0], step):
+        cv2.line(both, (0, y), (both.shape[1] - 1, y), (0, 255, 0), 1, cv2.LINE_AA)
+    return both
+
+
+# =============================== 立体匹配：SGBM ===============================
+class SGBMMatcher:
+    """传统方法：半全局块匹配 SGBM + 左右一致性 + WLS 滤波（有 opencv-contrib 时）。"""
+    name = "SGBM"
+
+    def __init__(self, num_disp=256, block=5, wls=True):
+        ch = 3
+        self.left = cv2.StereoSGBM_create(
+            minDisparity=0, numDisparities=num_disp, blockSize=block,
+            P1=8 * ch * block ** 2, P2=32 * ch * block ** 2,
+            disp12MaxDiff=1, preFilterCap=63, uniquenessRatio=10,
+            speckleWindowSize=100, speckleRange=2, mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+        self.wls = None
+        if wls and hasattr(cv2, "ximgproc"):
+            self.right = cv2.ximgproc.createRightMatcher(self.left)
+            self.wls = cv2.ximgproc.createDisparityWLSFilter(self.left)
+            self.wls.setLambda(8000.0)
+            self.wls.setSigmaColor(1.2)
+
+    def __call__(self, left, right):
+        gl = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
+        gr = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+        dl = self.left.compute(gl, gr)
+        if self.wls is not None:
+            dr = self.right.compute(gr, gl)
+            d = self.wls.filter(dl, left, disparity_map_right=dr)
+            conf = self.wls.getConfidenceMap()
+            disp = d.astype(np.float32) / 16.0
+            disp[(conf < 50) | (dl <= 0)] = 0  # 低置信度、原始无效的点去掉，保证测量可靠
+        else:
+            disp = dl.astype(np.float32) / 16.0
+        disp[disp <= 0] = 0
+        return disp
+
+
+# =============================== 立体匹配：RAFT-Stereo ===============================
+RAFT_MODELS = {
+    # 名字: (权重文件, 结构参数, 默认迭代次数)
+    "middlebury": ("raftstereo-middlebury.pth", {}, 32),          # 精度最好，官方推荐用于真实场景
+    "eth3d": ("raftstereo-eth3d.pth", {}, 32),
+    "realtime": ("raftstereo-realtime.pth",                       # 轻量实时版
+                 dict(shared_backbone=True, n_downsample=3, n_gru_layers=2, slow_fast_gru=True), 7),
+}
+
+
+class RAFTMatcher:
+    """深度学习方法：RAFT-Stereo（3DV 2021 最佳学生论文，KITTI 2015 榜单开源方法），只做推理。
+
+    scale < 1 时先缩小再推理、再把视差放大回原分辨率，显存小或要更快时用（4060 8GB 用 1.0 即可）。
+    """
+
+    def __init__(self, model="middlebury", iters=None, scale=1.0, device=None, fp16=True):
+        import argparse
+        import torch
+        sys.path.insert(0, str(C.ROOT / "raft_stereo"))
+        from core.raft_stereo import RAFTStereo
+
+        fname, arch, default_iters = RAFT_MODELS[model]
+        wpath = C.WEIGHTS_DIR / fname
+        if not wpath.exists():
+            raise FileNotFoundError(f"缺少权重 {wpath}，先运行：python download_weights.py")
+        a = argparse.Namespace(hidden_dims=[128] * 3, corr_implementation="reg", shared_backbone=False,
+                               corr_levels=4, corr_radius=4, n_downsample=2, context_norm="batch",
+                               slow_fast_gru=False, n_gru_layers=3, mixed_precision=False)
+        for k, v in arch.items():
+            setattr(a, k, v)
+        self.torch = torch
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        a.mixed_precision = fp16 and self.device == "cuda"
+        net = RAFTStereo(a)
+        sd = torch.load(str(wpath), map_location="cpu")
+        net.load_state_dict({k.replace("module.", "", 1): v for k, v in sd.items()})
+        self.net = net.to(self.device).eval()
+        self.iters = iters or default_iters
+        self.scale = scale
+        self.name = f"RAFT-Stereo({model})"
+        if self.device == "cpu":
+            print("⚠️ 未检测到 CUDA，RAFT 在 CPU 上会很慢；建议安装 CUDA 版 PyTorch")
+
+    def __call__(self, left, right):
+        torch = self.torch
+        h, w = left.shape[:2]
+        if self.scale != 1.0:
+            left = cv2.resize(left, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+            right = cv2.resize(right, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+
+        def to_t(img):
+            t = torch.from_numpy(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float()[None]
+            return t.to(self.device)
+
+        l, r = to_t(left), to_t(right)
+        H, W = l.shape[-2:]
+        ph, pw = (32 - H % 32) % 32, (32 - W % 32) % 32
+        pad = (pw // 2, pw - pw // 2, ph // 2, ph - ph // 2)
+        l = torch.nn.functional.pad(l, pad, mode="replicate")
+        r = torch.nn.functional.pad(r, pad, mode="replicate")
+        with torch.no_grad():
+            _, flow = self.net(l, r, iters=self.iters, test_mode=True)
+        flow = flow[..., pad[2]:pad[2] + H, pad[0]:pad[0] + W]
+        disp = (-flow[0, 0]).float().cpu().numpy()
+        if self.scale != 1.0:
+            disp = cv2.resize(disp, (w, h), interpolation=cv2.INTER_LINEAR) / self.scale
+        disp[disp <= 0] = 0
+        return disp
+
+
+def make_matcher(method="raft", **kw):
+    method = method.lower()
+    if method == "sgbm":
+        return SGBMMatcher()
+    if method in ("raft", "middlebury"):
+        return RAFTMatcher("middlebury", **kw)
+    if method in RAFT_MODELS:
+        return RAFTMatcher(method, **kw)
+    raise ValueError(f"未知方法 {method}，可选 sgbm / raft / realtime / eth3d")
+
+
+def timed(matcher, left, right):
+    t = time.time()
+    disp = matcher(left, right)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except ImportError:
+        pass
+    return disp, time.time() - t
+
+
+# =============================== 可视化与点云 ===============================
+def colorize_disp(disp, vmax=None):
+    valid = disp > 0
+    vmax = vmax or (np.percentile(disp[valid], 99) if valid.any() else 1.0)
+    v = np.clip(disp / max(vmax, 1e-6) * 255, 0, 255).astype(np.uint8)
+    col = cv2.applyColorMap(v, cv2.COLORMAP_TURBO)
+    col[~valid] = 0
+    return col
+
+
+def disp_to_depth(disp, rect):
+    """视差 → 深度图 Z（米）：Z = f·B / (d + doffs)，无效处为 0。"""
+    z = np.zeros_like(disp, dtype=np.float32)
+    m = disp > 0
+    z[m] = rect.f * rect.baseline / (disp[m] + rect.doffs)
+    return z
+
+
+def colorize_depth(depth, zmin=C.Z_MIN, zmax=1.5, bar=True):
+    """深度着色：近处红、远处蓝，右侧带米制刻度条。"""
+    valid = (depth > zmin) & (depth < C.Z_MAX)
+    t = np.clip((depth - zmin) / (zmax - zmin), 0, 1)
+    col = cv2.applyColorMap((255 * (1 - t)).astype(np.uint8), cv2.COLORMAP_TURBO)
+    col[~valid] = 0
+    if bar:
+        h = col.shape[0]
+        b = np.zeros((h, 90, 3), np.uint8)
+        ramp = np.linspace(255, 0, h - 40).astype(np.uint8)[:, None].repeat(24, 1)
+        b[20:h - 20, 10:34] = cv2.applyColorMap(ramp, cv2.COLORMAP_TURBO)
+        for v in np.linspace(zmin, zmax, 6):
+            y = int(20 + (v - zmin) / (zmax - zmin) * (h - 41))
+            cv2.putText(b, f"{v:.2f}m", (38, y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        col = np.hstack([col, b])
+    return col
+
+
+def disp_to_points(disp, Q, color_bgr, z_range=(C.Z_MIN, C.Z_MAX), step=1):
+    """视差 → 三维点（米，左相机坐标系）+ RGB 颜色。"""
+    xyz = cv2.reprojectImageTo3D(disp.astype(np.float32), Q)
+    if step > 1:  # 实时显示时隔点取样，减少点数
+        xyz, disp, color_bgr = xyz[::step, ::step], disp[::step, ::step], color_bgr[::step, ::step]
+    z = xyz[..., 2]
+    m = (disp > 0) & np.isfinite(z) & (z > z_range[0]) & (z < z_range[1])
+    pts = xyz[m].astype(np.float32)
+    rgb = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2RGB)[m]
+    return pts, rgb
+
+
+def save_ply(path, pts, rgb):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = np.empty(len(pts), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+                                     ("red", "u1"), ("green", "u1"), ("blue", "u1")])
+    data["x"], data["y"], data["z"] = pts[:, 0], pts[:, 1], pts[:, 2]
+    data["red"], data["green"], data["blue"] = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+    with open(path, "wb") as f:
+        f.write((f"ply\nformat binary_little_endian 1.0\nelement vertex {len(pts)}\n"
+                 "property float x\nproperty float y\nproperty float z\n"
+                 "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").encode())
+        f.write(data.tobytes())
+
+
+def save_pcd(path, pts, rgb):
+    """PCL 的 PCD 格式（二进制，带 rgb），CloudCompare / PCL / Open3D 都能直接打开。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rgb_u32 = (rgb[:, 0].astype(np.uint32) << 16) | (rgb[:, 1].astype(np.uint32) << 8) | rgb[:, 2].astype(np.uint32)
+    data = np.empty(len(pts), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<u4")])
+    data["x"], data["y"], data["z"], data["rgb"] = pts[:, 0], pts[:, 1], pts[:, 2], rgb_u32
+    header = ("# .PCD v0.7 - Point Cloud Data file format\nVERSION 0.7\nFIELDS x y z rgb\n"
+              "SIZE 4 4 4 4\nTYPE F F F U\nCOUNT 1 1 1 1\n"
+              f"WIDTH {len(pts)}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS {len(pts)}\nDATA binary\n")
+    with open(path, "wb") as f:
+        f.write(header.encode())
+        f.write(data.tobytes())
+
+
+# =============================== 测量 ===============================
+def sample_disp(disp, x, y, r=2):
+    """在 (x, y) 周围 (2r+1)² 窗口取有效视差中值，减小单点噪声。"""
+    h, w = disp.shape
+    x0, x1 = max(0, int(round(x)) - r), min(w, int(round(x)) + r + 1)
+    y0, y1 = max(0, int(round(y)) - r), min(h, int(round(y)) + r + 1)
+    win = disp[y0:y1, x0:x1]
+    v = win[win > 0]
+    return float(np.median(v)) if v.size else 0.0
+
+
+def pixel_to_3d(x, y, d, Q):
+    """单个像素 + 视差 → 三维点（米）。"""
+    if d <= 0:
+        return None
+    X = Q @ np.array([x, y, d, 1.0])
+    return X[:3] / X[3]
+
+
+def find_board(gray):
+    """在校正后的左图里找棋盘内角点（亚像素）。"""
+    pattern = (C.BOARD_COLS, C.BOARD_ROWS)
+    ok, corners = cv2.findChessboardCornersSB(gray, pattern, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE)
+    if not ok:
+        ok, corners = cv2.findChessboardCorners(gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE)
+        if not ok:
+            return None
+        corners = cv2.cornerSubPix(gray, corners, (5, 5), (-1, -1),
+                                   (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-4))
+    return corners.reshape(-1, 2)
+
+
+def board_lengths(left_rect, disp, Q):
+    """用棋盘做精度验证：从视差图恢复角点三维坐标，量出
+
+    - width：一行首尾角点距离，真值 (cols-1)·square
+    - height：一列首尾角点距离，真值 (rows-1)·square
+    - diag：对角线，真值 sqrt(width²+height²)
+    返回 dict(名字 -> (测量 mm, 真值 mm))，以及棋盘中心深度（米），失败返回 None。
+    """
+    gray = cv2.cvtColor(left_rect, cv2.COLOR_BGR2GRAY)
+    corners = find_board(gray)
+    if corners is None:
+        return None
+    cols, rows, s = C.BOARD_COLS, C.BOARD_ROWS, C.SQUARE_MM
+    P = []
+    for (x, y) in corners:
+        P.append(pixel_to_3d(x, y, sample_disp(disp, x, y), Q))
+    if any(p is None for p in P):
+        return None
+    P = np.array(P).reshape(rows, cols, 3) * 1000.0  # 毫米
+    tw, th = (cols - 1) * s, (rows - 1) * s
+    res = {
+        "width": (float(np.mean([np.linalg.norm(P[r, -1] - P[r, 0]) for r in range(rows)])), tw),
+        "height": (float(np.mean([np.linalg.norm(P[-1, c] - P[0, c]) for c in range(cols)])), th),
+        "diag": (float(np.linalg.norm(P[-1, -1] - P[0, 0])), float(np.hypot(tw, th))),
+    }
+    depth = float(np.mean(P[..., 2])) / 1000.0
+    return res, depth, corners
