@@ -319,29 +319,6 @@ def reconstruct():
     return task("重建", run)
 
 
-@app.route("/api/cloud")
-def cloud():
-    """实时点云：返回降采样后的点（float32 xyz + uint8 rgb），给前端 three.js 显示。
-    since=上一帧时间戳：没有新视差时返回 204，不重复传；点数上限 max（默认 60000），超出随机抽取。"""
-    st.live_on = True
-    if st.live is None or st.rect is None:
-        return Response(status=204)
-    L, disp, ts = st.live
-    if request.args.get("since") == f"{ts:.6f}":
-        return Response(status=204)
-    step = int(request.args.get("step", 4))
-    cap = int(request.args.get("max", 60000))
-    pts, rgb = S.disp_to_points(disp, st.rect.Q, L, step=step)
-    if len(pts) > cap:
-        sel = np.random.default_rng(0).choice(len(pts), cap, replace=False)
-        pts, rgb = pts[sel], rgb[sel]
-    n = np.array([len(pts)], np.uint32)
-    r = Response(n.tobytes() + pts.astype(np.float32).tobytes() + rgb.astype(np.uint8).tobytes(),
-                 mimetype="application/octet-stream")
-    r.headers["X-Ts"] = f"{ts:.6f}"
-    return r
-
-
 @app.post("/api/measure")
 def measure():
     d = request.json
