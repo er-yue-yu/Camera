@@ -13,7 +13,9 @@ import config as C
 def open_camera(index=C.CAM_INDEX, verbose=True):
     """打开左右并排输出的双目相机（Windows 用 DirectShow，其他系统用默认后端）。
     必须用 MJPG：2560×720 若退回未压缩的 YUYV，USB2.0 带宽只够几帧每秒。"""
-    api = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY
+    api = cv2.CAP_ANY
+    if sys.platform.startswith("win"):
+        api = {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF}.get(getattr(C, "CAM_BACKEND", "dshow"), cv2.CAP_ANY)
     cap = cv2.VideoCapture(index, api)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开摄像头 {index}，试试 --cam 0 / 2")

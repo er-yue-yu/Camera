@@ -40,6 +40,8 @@ python download_weights.py
 
 检查显卡：`python -c "import torch; print(torch.cuda.is_available())"` 输出 `True` 即可。
 
+画面卡（预览左上角帧率只有个位数）：先跑 `python cam_probe.py`，它会实测 dshow/msmf 两种取图后端在 2560×720 下的帧率，把快的那个写进 `config.py` 的 `CAM_BACKEND`。
+
 相机编号默认 1（笔记本自带摄像头一般是 0），打不开就在命令后加 `--cam 0` 或改 `config.py` 的 `CAM_INDEX`。
 
 ## 2. Web 界面（推荐）
