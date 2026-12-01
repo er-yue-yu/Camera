@@ -10,16 +10,80 @@ import config as C
 
 
 # =============================== 相机 ===============================
-def open_camera(index=C.CAM_INDEX):
-    """打开左右并排输出的双目相机（Windows 用 DirectShow，其他系统用默认后端）。"""
+def open_camera(index=C.CAM_INDEX, verbose=True):
+    """打开左右并排输出的双目相机（Windows 用 DirectShow，其他系统用默认后端）。
+    必须用 MJPG：2560×720 若退回未压缩的 YUYV，USB2.0 带宽只够几帧每秒。"""
     api = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, api)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, C.FRAME_W)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, C.FRAME_H)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开摄像头 {index}，试试 --cam 0 / 2")
+    mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+    cap.set(cv2.CAP_PROP_FOURCC, mjpg)          # 有的驱动要求先设格式再设分辨率
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, C.FRAME_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, C.FRAME_H)
+    cap.set(cv2.CAP_PROP_FOURCC, mjpg)          # 有的驱动设分辨率后会重置格式，再设一次
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)         # 只留最新一帧，减少延迟
+    if verbose:
+        fcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+        fcc = "".join(chr((fcc >> 8 * i) & 0xFF) for i in range(4))
+        print(f"相机 {index}：{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
+              f"格式 {fcc!r} 标称 {cap.get(cv2.CAP_PROP_FPS):.0f} fps")
+        if fcc.strip("\x00").upper() not in ("MJPG", ""):
+            print("⚠️ 相机没有用 MJPG，2560×720 会很卡；换 USB 3.0 口或检查驱动")
     return cap
+
+
+class Fps:
+    """滑动平均帧率。"""
+    def __init__(self):
+        self.t, self.v = time.time(), 0.0
+
+    def tick(self):
+        now = time.time()
+        dt, self.t = now - self.t, now
+        self.v = 0.9 * self.v + 0.1 * (1.0 / dt) if dt > 0 else self.v
+        return self.v
+
+
+class BoardDetector:
+    """后台线程检测棋盘：在半分辨率灰度图上找角点，主循环显示不会被卡住。
+    （杂乱背景下 findChessboardCorners 可能要几百毫秒到 1 秒多，放在主循环里画面就会一卡一卡。）"""
+    def __init__(self, scale=0.5):
+        import threading
+        self.scale, self.lock = scale, threading.Lock()
+        self.frame, self.res, self.res_t, self.alive = None, (None, None), 0.0, True
+        self.th = threading.Thread(target=self._run, daemon=True)
+        self.th.start()
+
+    def push(self, left, right):
+        with self.lock:
+            self.frame = (left, right)
+
+    def _find(self, img):
+        g = cv2.cvtColor(cv2.resize(img, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA),
+                         cv2.COLOR_BGR2GRAY)
+        ok, c = cv2.findChessboardCorners(g, (C.BOARD_COLS, C.BOARD_ROWS),
+                                          cv2.CALIB_CB_FAST_CHECK | cv2.CALIB_CB_ADAPTIVE_THRESH)
+        return c / self.scale if ok else None
+
+    def _run(self):
+        while self.alive:
+            with self.lock:
+                f, self.frame = self.frame, None
+            if f is None:
+                time.sleep(0.005); continue
+            r = (self._find(f[0]), self._find(f[1]))
+            with self.lock:
+                self.res, self.res_t = r, time.time()
+
+    def result(self, max_age=0.6):
+        """最近一次检测结果 (左角点, 右角点)；太旧就当没检测到。"""
+        with self.lock:
+            return self.res if time.time() - self.res_t < max_age else (None, None)
+
+    def stop(self):
+        self.alive = False
 
 
 def split_frame(frame):
